@@ -1,4 +1,7 @@
 coppeliasim-zmqremoteapi-client
+pyzmq
+cbor
+cbor2
 numpy
 matplotlib
 pynput
