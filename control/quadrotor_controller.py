@@ -1,0 +1,207 @@
+import math
+import numpy as np
+
+from input.keyboard_input import normalize_control_mode
+
+
+def wrap_angle(angle: float) -> float:
+    """Wrap angle in radians to [-pi, pi)."""
+    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _rot_x(angle: float) -> np.ndarray:
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=float)
+
+
+def _rot_y(angle: float) -> np.ndarray:
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=float)
+
+
+class QuadrotorDirectController:
+    """Direct dynamic quadrotor controller on SE(3) for velocity or acceleration commands.
+
+    Converts world-frame velocity or acceleration commands plus yaw rate into
+    body-Z thrust and geometric SO(3) attitude torques to be applied directly
+    to the dynamic quadrotor rigid body in CoppeliaSim.
+    """
+
+    def __init__(
+        self,
+        mass: float,
+        inertia: np.ndarray,
+        gravity: float = 9.81,
+        mode: str = "velocity",
+        max_speed: float = 0.8,
+        max_tilt_rad: float = 0.45,
+        vel_kp: float = 3.5,
+        accel_damping: float = 0.8,
+        att_omega_rp: float = 5.5,
+        att_omega_yaw: float = 4.5,
+        att_zeta: float = 0.95,
+        yaw_init: float = 0.0,
+        min_z: float = 0.25,
+        enable_manual_roll_pitch: bool = False,
+    ):
+        if mass <= 0.0:
+            raise ValueError(f"Quadrotor mass must be positive, got {mass}.")
+        inertia_arr = np.asarray(inertia, dtype=float).reshape(3, 3)
+        self.mass = float(mass)
+        self.inertia = 0.5 * (inertia_arr + inertia_arr.T)
+        self.gravity = float(gravity)
+        self.mode = normalize_control_mode(mode)
+        self.max_speed = float(max_speed)
+        self.max_tilt_rad = float(max_tilt_rad)
+        self.vel_kp = float(vel_kp)
+        self.accel_damping = float(accel_damping)
+        self.att_omega_rp = float(att_omega_rp)
+        self.att_omega_yaw = float(att_omega_yaw)
+        self.att_zeta = float(att_zeta)
+        self.yaw_des = wrap_angle(float(yaw_init))
+        self.min_z = float(min_z)
+        self.enable_manual_roll_pitch = bool(enable_manual_roll_pitch)
+        self.manual_roll = 0.0
+        self.manual_pitch = 0.0
+
+    def _desired_acceleration(
+        self,
+        pos: np.ndarray,
+        vel: np.ndarray,
+        u_star: np.ndarray,
+        dt: float,
+    ) -> np.ndarray:
+        cmd = np.asarray(u_star, dtype=float).copy()
+
+        if self.mode == "velocity":
+            speed_cmd = float(np.linalg.norm(cmd))
+            if speed_cmd > self.max_speed:
+                cmd = cmd * (self.max_speed / speed_cmd)
+            if pos[2] <= self.min_z and cmd[2] < 0.0:
+                cmd[2] = 0.0
+            # Cap gain for discrete-time ZOH stability at CoppeliaSim step sizes
+            kv = min(self.vel_kp, 0.45 / max(dt, 1e-3))
+            return kv * (cmd - vel)
+
+        # Acceleration mode: damped double-integrator feel with speed cap
+        if pos[2] <= self.min_z:
+            if cmd[2] < 0.0:
+                cmd[2] = 0.0
+            if vel[2] < 0.0:
+                cmd[2] = max(cmd[2], -3.0 * vel[2])
+
+        a_des = cmd - self.accel_damping * vel
+        speed = float(np.linalg.norm(vel))
+        if speed > 1e-6:
+            v_hat = vel / speed
+            radial = float(np.dot(a_des, v_hat))
+            soft_start = 0.9 * self.max_speed
+            if speed >= self.max_speed:
+                if radial > 0.0:
+                    a_des = a_des - radial * v_hat
+                a_des = a_des - 3.0 * (speed - self.max_speed) * v_hat
+            elif speed > soft_start and radial > 0.0:
+                taper = (self.max_speed - speed) / (self.max_speed - soft_start)
+                a_des = a_des - (1.0 - taper) * radial * v_hat
+        return a_des
+
+    def compute_wrench(
+        self,
+        pos: np.ndarray,
+        vel: np.ndarray,
+        rot_mat: np.ndarray,
+        omega_world: np.ndarray,
+        u_star: np.ndarray,
+        rpy_rate: np.ndarray,
+        dt: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute world-frame force and torque to apply to the quadrotor body.
+
+        Returns:
+            force_world: shape (3,) force [Fx, Fy, Fz] in Newtons
+            torque_world: shape (3,) torque [Tx, Ty, Tz] in N*m
+            a_des: shape (3,) desired world-frame translational acceleration in m/s^2
+        """
+        pos = np.asarray(pos, dtype=float)
+        vel = np.asarray(vel, dtype=float)
+        rot_mat = np.asarray(rot_mat, dtype=float).reshape(3, 3)
+        omega_world = np.asarray(omega_world, dtype=float)
+        rpy_rate = np.asarray(rpy_rate, dtype=float)
+        dt_safe = max(float(dt), 1e-3)
+
+        self.yaw_des = wrap_angle(self.yaw_des + float(rpy_rate[2]) * dt_safe)
+        if self.enable_manual_roll_pitch:
+            self.manual_roll = float(
+                np.clip(self.manual_roll + float(rpy_rate[0]) * dt_safe, -self.max_tilt_rad, self.max_tilt_rad)
+            )
+            self.manual_pitch = float(
+                np.clip(self.manual_pitch + float(rpy_rate[1]) * dt_safe, -self.max_tilt_rad, self.max_tilt_rad)
+            )
+        else:
+            self.manual_roll = 0.0
+            self.manual_pitch = 0.0
+
+        a_des = self._desired_acceleration(pos, vel, u_star, dt_safe)
+
+        # Desired total force in world frame (compensating gravity along +Z)
+        f_des = self.mass * (a_des + np.array([0.0, 0.0, self.gravity], dtype=float))
+        min_fz = 0.25 * self.mass * self.gravity
+        if f_des[2] < min_fz:
+            f_des[2] = min_fz
+
+        # Enforce maximum tilt cone around world vertical
+        f_xy = math.hypot(f_des[0], f_des[1])
+        max_f_xy = f_des[2] * math.tan(self.max_tilt_rad)
+        if f_xy > max_f_xy and f_xy > 1e-9:
+            scale = max_f_xy / f_xy
+            f_des[0] *= scale
+            f_des[1] *= scale
+
+        # Construct desired rotation matrix R_des from desired thrust axis and yaw
+        b3_des = f_des / np.linalg.norm(f_des)
+        c1_des = np.array([math.cos(self.yaw_des), math.sin(self.yaw_des), 0.0], dtype=float)
+        b2_cross = np.cross(b3_des, c1_des)
+        b2_norm = float(np.linalg.norm(b2_cross))
+        if b2_norm < 1e-6:
+            c1_des = np.array([-math.sin(self.yaw_des), math.cos(self.yaw_des), 0.0], dtype=float)
+            b2_cross = np.cross(b3_des, c1_des)
+            b2_norm = float(np.linalg.norm(b2_cross))
+        b2_des = b2_cross / b2_norm
+        b1_des = np.cross(b2_des, b3_des)
+        r_des = np.column_stack((b1_des, b2_des, b3_des))
+
+        if self.enable_manual_roll_pitch and (self.manual_roll != 0.0 or self.manual_pitch != 0.0):
+            r_des = r_des @ _rot_y(self.manual_pitch) @ _rot_x(self.manual_roll)
+
+        # Apply collective thrust strictly along the quadrotor's actual body +Z axis
+        b3 = rot_mat[:, 2]
+        thrust = max(0.0, float(np.dot(f_des, b3)))
+        force_world = thrust * b3
+
+        # Geometric SO(3) attitude tracking error
+        rot_err_mat = 0.5 * (r_des.T @ rot_mat - rot_mat.T @ r_des)
+        e_rot = np.array([rot_err_mat[2, 1], rot_err_mat[0, 2], rot_err_mat[1, 0]], dtype=float)
+
+        omega_body = rot_mat.T @ omega_world
+        omega_des_world = np.array([0.0, 0.0, float(rpy_rate[2])], dtype=float)
+        e_omega = omega_body - rot_mat.T @ omega_des_world
+
+        # Discrete-time ZOH stability caps on natural frequencies
+        omega_rp = min(self.att_omega_rp, 0.35 / dt_safe)
+        omega_yaw = min(self.att_omega_yaw, 0.30 / dt_safe)
+
+        kr = np.array([omega_rp**2, omega_rp**2, omega_yaw**2], dtype=float)
+        kw = np.array(
+            [
+                2.0 * self.att_zeta * omega_rp,
+                2.0 * self.att_zeta * omega_rp,
+                2.0 * self.att_zeta * omega_yaw,
+            ],
+            dtype=float,
+        )
+
+        ang_acc_des = -(kr * e_rot + kw * e_omega)
+        tau_body = self.inertia @ ang_acc_des + np.cross(omega_body, self.inertia @ omega_body)
+        tau_world = rot_mat @ tau_body
+
+        return force_world, tau_world, a_des
