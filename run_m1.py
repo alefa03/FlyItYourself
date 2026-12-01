@@ -7,32 +7,29 @@ from control.double_integrator import DoubleIntegratorModel
 from input.keyboard_input import KeyboardPilotInput
 from bridge.logger import FlightLogger
 
-# --- Scene object paths ---
 DRONE_PATH = "/Quadcopter"
 TARGET_PATH = "/Quadcopter/base/target"
 GOAL_PATH = "/goal"
 STATIC_OBS_PATH = "/obs_static_1"
 MOVING_OBS_PATH = "/obs_moving_1"
 
-# --- Collision radii ---
 DRONE_RADIUS = 0.25
 STATIC_OBS_RADIUS = 0.25
 MOVING_OBS_RADIUS = 0.25
 
-# --- Simulation / control settings ---
-SIM_DURATION = 200.0
-MIN_Z = 0.25  # Prevent commanding target below floor
-ENABLE_MANUAL_ROLL_PITCH = False  # Set True if you also want Z/X (roll) and C/V (pitch) on /target
+MIN_Z = 0.25
+ENABLE_MANUAL_ROLL_PITCH = False
 MAX_TILT_RAD = 0.45
 
-# Slower moving obstacle sinusoidal motion parameters (along Y axis)
+ACCEL_MAG = 0.45
+YAW_RATE = 0.45
+TILT_RATE = 0.45
+MAX_SPEED = 0.8
+
+# Moving obstacle sinusoidal motion parameters (along Y axis)
 MOV_CENTER = np.array([1.5, 0.0, 1.0], dtype=float)
 MOV_AMP_Y = 0.6
 MOV_FREQ_HZ = 0.15
-
-# Recovery guard tuning so a physical knock doesn't cause spiraling/yanking
-MAX_TARGET_LAG = 0.75       # Max allowed distance between model.p and actual drone_pos
-TARGET_SYNC_BLEND = 0.25    # Blend factor toward drone_pos when knocked off or lagging
 
 # --- Onboard camera settings ---
 CAMERA_RESOLUTION = (320, 180)
@@ -102,7 +99,7 @@ def main():
     drone_col = sim.createCollection()
     sim.addItemToCollection(drone_col, sim.handle_tree, drone_handle, 0)
 
-    pilot = KeyboardPilotInput(accel_mag=0.6, yaw_rate=1.0, tilt_rate=0.6)
+    pilot = KeyboardPilotInput(accel_mag=ACCEL_MAG, yaw_rate=YAW_RATE, tilt_rate=TILT_RATE)
     logger = FlightLogger("logs/m1_flight.csv")
     camera_handle = create_onboard_camera(sim, drone_handle)
     camera_view_handle = None
@@ -129,7 +126,7 @@ def main():
         if moving_obs_handle is not None:
             sim.setObjectPosition(moving_obs_handle, sim.handle_world, MOV_CENTER.tolist())
 
-        model = DoubleIntegratorModel(p0=p_init, damping=1.5, max_speed=1.2)
+        model = DoubleIntegratorModel(p0=p_init, damping=1.8, max_speed=MAX_SPEED)
 
         prev_drone_pos = p_init.copy()
         prev_t = sim.getSimulationTime()
@@ -137,14 +134,15 @@ def main():
         camera_view_handle = sim.floatingViewAdd(*CAMERA_VIEW, 2 | 4 | 8)
         sim.adjustView(camera_view_handle, camera_handle, 64, "Quadrotor camera")
 
-        print("Click CoppeliaSim to watch. Controls: W/A/S/D (X/Y), R/F (Z), Q/E (Yaw). Ctrl+C to stop.")
+        print("Running continuously until Ctrl+C. Controls: W/A/S/D (X/Y), R/F (Z), Q/E (Yaw).")
 
-        while (t := sim.getSimulationTime()) < SIM_DURATION:
+        while True:
+            t = sim.getSimulationTime()
             dt = sim.getSimulationTimeStep()
             if dt <= 0:
                 dt = max(t - prev_t, 1e-3)
 
-            # Update moving obstacle position & exact velocity
+            # 1. Update moving obstacle position & exact velocity
             if moving_obs_handle is not None:
                 omega = 2.0 * math.pi * MOV_FREQ_HZ
                 moving_pos = MOV_CENTER.copy()
@@ -156,12 +154,11 @@ def main():
                 moving_pos = np.zeros(3, dtype=float)
                 moving_vel = np.zeros(3, dtype=float)
 
-            # Read actual quadcopter pose & estimate velocity before updating target
+            # 2. Read actual quadcopter state & measure collisions/distances
             drone_pos = np.array(sim.getObjectPosition(drone_handle, sim.handle_world), dtype=float)
             drone_rpy = np.array(sim.getObjectOrientation(drone_handle, sim.handle_world), dtype=float)
             drone_vel = (drone_pos - prev_drone_pos) / dt if t > prev_t else np.zeros(3)
 
-            # Compute distances & collision check
             if static_obs_handle is not None:
                 static_pos = np.array(sim.getObjectPosition(static_obs_handle, sim.handle_world), dtype=float)
                 dist_static = float(np.linalg.norm(drone_pos - static_pos))
@@ -194,19 +191,15 @@ def main():
             if not math.isnan(dist_moving) and dist_moving <= (DRONE_RADIUS + MOVING_OBS_RADIUS):
                 sim_collision = 1
 
-            # Pilot nominal acceleration command u* and orientation rates (no CBF filter in M1)
+            # 3. Pilot nominal command & propagate target strictly from keyboard commands
             u_star, rpy_rate = pilot.get_nominal_command()
             u_applied = u_star
 
-            # Dampen/reset model velocity on collision or large tracking lag so /target doesn't yank a knocked drone
-            if sim_collision:
-                model.v = np.zeros(3, dtype=float)
-                model.p = model.p + TARGET_SYNC_BLEND * (drone_pos - model.p)
-            elif np.linalg.norm(model.p - drone_pos) > MAX_TARGET_LAG:
-                model.v *= 0.5
-                model.p = model.p + TARGET_SYNC_BLEND * (drone_pos - model.p)
+            p_next, _ = model.step(u_applied, dt)
+            p_next[2] = max(p_next[2], MIN_Z)
+            model.p = p_next.copy()
+            sim.setObjectPosition(target_handle, sim.handle_world, p_next.tolist())
 
-            # Update target orientation (always yaw; optionally roll & pitch)
             if ENABLE_MANUAL_ROLL_PITCH:
                 target_rpy[0] = np.clip(target_rpy[0] + rpy_rate[0] * dt, -MAX_TILT_RAD, MAX_TILT_RAD)
                 target_rpy[1] = np.clip(target_rpy[1] + rpy_rate[1] * dt, -MAX_TILT_RAD, MAX_TILT_RAD)
@@ -216,12 +209,6 @@ def main():
 
             target_rpy[2] = wrap_angle(target_rpy[2] + rpy_rate[2] * dt)
             sim.setObjectOrientation(target_handle, sim.handle_world, target_rpy.tolist())
-
-            # Propagate double integrator & move /target
-            p_next, _ = model.step(u_applied, dt)
-            p_next[2] = max(p_next[2], MIN_Z)
-            model.p = p_next.copy()
-            sim.setObjectPosition(target_handle, sim.handle_world, p_next.tolist())
 
             logger.log_step(
                 t=t,
@@ -238,16 +225,16 @@ def main():
 
             if np.linalg.norm(u_star) > 0 or np.linalg.norm(rpy_rate) > 0 or sim_collision:
                 print(
-                    f"t={t:5.2f}s | pos={np.round(drone_pos, 2)} | "
-                    f"vel={np.round(drone_vel, 2)} | "
-                    f"yaw={math.degrees(drone_rpy[2]):6.1f}deg | "
-                    f"d_stat={dist_static:.2f}m | d_mov={dist_moving:.2f}m | col={sim_collision}"
+                    f"t={t:5.2f}s | drone={np.round(drone_pos, 2)} | target={np.round(p_next, 2)} | "
+                    f"d_mov={dist_moving:.2f}m | col={sim_collision}"
                 )
 
             prev_drone_pos = drone_pos
             prev_t = t
 
             sim.step()
+    except KeyboardInterrupt:
+        print("\nCtrl+C received. Stopping simulation...")
     finally:
         pilot.close()
         logger.close()
