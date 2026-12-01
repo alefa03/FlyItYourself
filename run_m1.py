@@ -1,15 +1,43 @@
+import math
 import time
 import numpy as np
 from coppeliasim_zmqremoteapi_client import RemoteAPIClient
 
 from control.double_integrator import DoubleIntegratorModel
 from input.keyboard_input import KeyboardPilotInput
+from bridge.logger import FlightLogger
 
 DRONE_PATH = "/Quadcopter"
 TARGET_PATH = "/Quadcopter/base/target"
-OBS_PATH = "/obj_static_1"
+GOAL_PATH = "/goal"
+STATIC_OBS_PATH = "/obs_static_1"
+MOVING_OBS_PATH = "/obs_moving_1"
+
+DRONE_RADIUS = 0.25
+STATIC_OBS_RADIUS = 0.25
+MOVING_OBS_RADIUS = 0.25
+
 SIM_DURATION = 200.0
-MIN_Z = 0.25  # Prevent commanding target below floor
+MIN_Z = 0.25
+
+# Moving obstacle sinusoidal motion parameters (along Y axis)
+MOV_CENTER = np.array([1.5, 0.0, 1.0], dtype=float)
+MOV_AMP_Y = 1.2
+MOV_FREQ_HZ = 0.25
+
+
+def safe_get_object(sim, path: str):
+    try:
+        return sim.getObject(path)
+    except Exception:
+        print(f"Note: optional object '{path}' not found in scene.")
+        return None
+
+
+def is_colliding(sim, entity_a: int, entity_b: int) -> bool:
+    out = sim.checkCollision(entity_a, entity_b)
+    res = out[0] if isinstance(out, (tuple, list)) else out
+    return bool(res and res > 0)
 
 
 def main():
@@ -18,9 +46,15 @@ def main():
 
     drone_handle = sim.getObject(DRONE_PATH)
     target_handle = sim.getObject(TARGET_PATH)
-    obs_handle = sim.getObject(OBS_PATH)
+    goal_handle = safe_get_object(sim, GOAL_PATH)
+    static_obs_handle = safe_get_object(sim, STATIC_OBS_PATH)
+    moving_obs_handle = safe_get_object(sim, MOVING_OBS_PATH)
+
+    drone_col = sim.createCollection()
+    sim.addItemToCollection(drone_col, sim.handle_tree, drone_handle, 0)
 
     pilot = KeyboardPilotInput(accel_mag=0.6)
+    logger = FlightLogger("logs/m1_flight.csv")
 
     sim.setStepping(True)
     sim.startSimulation()
@@ -31,13 +65,21 @@ def main():
     p_init[2] = max(p_init[2], 0.8)
     sim.setObjectPosition(target_handle, sim.handle_world, p_init.tolist())
 
+    if moving_obs_handle is not None:
+        sim.setObjectPosition(moving_obs_handle, sim.handle_world, MOV_CENTER.tolist())
+        prev_moving_pos = MOV_CENTER.copy()
+    else:
+        prev_moving_pos = np.zeros(3, dtype=float)
+
     model = DoubleIntegratorModel(p0=p_init, damping=1.5, max_speed=1.2)
 
     prev_drone_pos = p_init.copy()
-    prev_obs_pos = np.array(sim.getObjectPosition(obs_handle, sim.handle_world), dtype=float)
     prev_t = sim.getSimulationTime()
+    min_dist_static = math.inf
+    min_dist_moving = math.inf
 
-    print("Click CoppeliaSim to watch, and use W/A/S/D and R/F. Ctrl+C to stop.")
+    print("Running M1 with goal + static obstacle + moving obstacle + CSV logging.")
+    print("Use W/A/S/D and R/F to fly. Press Ctrl+C to stop and save log.")
 
     try:
         while (t := sim.getSimulationTime()) < SIM_DURATION:
@@ -45,41 +87,98 @@ def main():
             if dt <= 0:
                 dt = max(t - prev_t, 1e-3)
 
-            obs_pos = np.array(sim.getObjectPosition(obs_handle, sim.handle_world), dtype=float)
-            obs_vel = (obs_pos - prev_obs_pos) / dt if t > prev_t else np.zeros(3)
+            # 1. Update moving obstacle position & exact velocity
+            if moving_obs_handle is not None:
+                omega = 2.0 * math.pi * MOV_FREQ_HZ
+                moving_pos = MOV_CENTER.copy()
+                moving_pos[1] = MOV_CENTER[1] + MOV_AMP_Y * math.sin(omega * t)
+                moving_vel = np.zeros(3, dtype=float)
+                moving_vel[1] = MOV_AMP_Y * omega * math.cos(omega * t)
+                sim.setObjectPosition(moving_obs_handle, sim.handle_world, moving_pos.tolist())
+            else:
+                moving_pos = np.zeros(3, dtype=float)
+                moving_vel = np.zeros(3, dtype=float)
 
-            # 1. Pilot nominal acceleration command u* (no CBF filter in M1)
+            # 2. Pilot nominal acceleration command u* (no CBF filter in M1)
             u_star = pilot.get_nominal_command()
             u_applied = u_star
 
-            # 2. Propagate double integrator & move /target smoothly
-            p_next, v_next = model.step(u_applied, dt)
+            # 3. Propagate double integrator & move /target
+            p_next, _ = model.step(u_applied, dt)
             p_next[2] = max(p_next[2], MIN_Z)
             model.p = p_next.copy()
             sim.setObjectPosition(target_handle, sim.handle_world, p_next.tolist())
 
-            # 3. Read actual quadcopter position and estimate velocity
-            sim_drone_pos = np.array(sim.getObjectPosition(drone_handle, sim.handle_world), dtype=float)
-            sim_drone_vel = (sim_drone_pos - prev_drone_pos) / dt if t > prev_t else np.zeros(3)
+            # 4. Read actual quadcopter pose & estimate velocity
+            drone_pos = np.array(sim.getObjectPosition(drone_handle, sim.handle_world), dtype=float)
+            drone_vel = (drone_pos - prev_drone_pos) / dt if t > prev_t else np.zeros(3)
 
-            dist_to_obs = float(np.linalg.norm(sim_drone_pos - obs_pos))
-            if np.linalg.norm(u_star) > 0:
+            # 5. Compute distances & collision check
+            if static_obs_handle is not None:
+                static_pos = np.array(sim.getObjectPosition(static_obs_handle, sim.handle_world), dtype=float)
+                dist_static = float(np.linalg.norm(drone_pos - static_pos))
+                min_dist_static = min(min_dist_static, dist_static)
+            else:
+                dist_static = math.nan
+
+            if moving_obs_handle is not None:
+                dist_moving = float(np.linalg.norm(drone_pos - moving_pos))
+                min_dist_moving = min(min_dist_moving, dist_moving)
+            else:
+                dist_moving = math.nan
+
+            if goal_handle is not None:
+                goal_pos = np.array(sim.getObjectPosition(goal_handle, sim.handle_world), dtype=float)
+                dist_goal = float(np.linalg.norm(drone_pos - goal_pos))
+            else:
+                dist_goal = math.nan
+
+            sim_collision = 0
+            try:
+                for obs_h in (static_obs_handle, moving_obs_handle):
+                    if obs_h is not None and is_colliding(sim, drone_col, obs_h):
+                        sim_collision = 1
+            except Exception as exc:
+                print(f"Collision check warning: {exc}")
+
+            if not math.isnan(dist_static) and dist_static <= (DRONE_RADIUS + STATIC_OBS_RADIUS):
+                sim_collision = 1
+            if not math.isnan(dist_moving) and dist_moving <= (DRONE_RADIUS + MOVING_OBS_RADIUS):
+                sim_collision = 1
+
+            logger.log_step(
+                t=t,
+                drone_pos=drone_pos,
+                drone_vel=drone_vel,
+                u_star=u_star,
+                u_applied=u_applied,
+                dist_static=dist_static,
+                dist_moving=dist_moving,
+                moving_vel=moving_vel,
+                dist_goal=dist_goal,
+                sim_collision=sim_collision,
+            )
+
+            if np.linalg.norm(u_star) > 0 or sim_collision:
                 print(
-                    f"t={t:5.2f}s | pos={np.round(sim_drone_pos, 2)} | "
-                    f"vel={np.round(sim_drone_vel, 2)} | dist_obs={dist_to_obs:.2f}m"
+                    f"t={t:5.2f}s | pos={np.round(drone_pos, 2)} | "
+                    f"d_stat={dist_static:.2f}m | d_mov={dist_moving:.2f}m | "
+                    f"d_goal={dist_goal:.2f}m | col={sim_collision}"
                 )
 
-            prev_drone_pos = sim_drone_pos
-            prev_obs_pos = obs_pos
+            prev_drone_pos = drone_pos
+            prev_moving_pos = moving_pos
             prev_t = t
 
             sim.step()
     finally:
         pilot.close()
+        logger.close()
         sim.stopSimulation()
         while sim.getSimulationState() != sim.simulation_stopped:
             time.sleep(0.01)
-        print("Simulation stopped.")
+        print("Simulation stopped. Log saved to logs/m1_flight.csv")
+        print(f"Min dist static: {min_dist_static:.3f}m | Min dist moving: {min_dist_moving:.3f}m")
 
 
 if __name__ == "__main__":
