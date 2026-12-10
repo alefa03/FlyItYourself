@@ -20,11 +20,18 @@ def _rot_y(angle: float) -> np.ndarray:
 
 
 class QuadrotorDirectController:
-    """Direct dynamic quadrotor controller on SE(3) for velocity or acceleration commands.
+    """Two-stage feedback-linearizing quadrotor controller on SE(3).
 
-    Converts world-frame velocity or acceleration commands plus yaw rate into
-    body-Z thrust and geometric SO(3) attitude torques to be applied directly
-    to the dynamic quadrotor rigid body in CoppeliaSim.
+    Stage 1 (``compute_nominal_input``):
+        Converts pilot commands (desired world-frame velocity or acceleration)
+        into the nominal acceleration input u* in R^3 of the feedback-linearized
+        double integrator p_ddot = u.
+
+    Stage 2 (``compute_wrench``):
+        Executes a desired world-frame acceleration u_applied in R^3 (either u*
+        directly in unfiltered flight, or the CBF-filtered input in shared
+        control) by cancelling gravity and tracking the corresponding thrust
+        direction and yaw on SO(3), applying force and torque to the rigid body.
     """
 
     def __init__(
@@ -34,11 +41,11 @@ class QuadrotorDirectController:
         gravity: float = 9.81,
         mode: str = "velocity",
         max_speed: float = 0.8,
-        max_tilt_rad: float = 0.45,
+        max_tilt_rad: float = 0.60,
         vel_kp: float = 3.5,
         accel_damping: float = 0.8,
-        att_omega_rp: float = 5.5,
-        att_omega_yaw: float = 4.5,
+        att_omega_rp: float = 12.0,
+        att_omega_yaw: float = 6.0,
         att_zeta: float = 0.95,
         yaw_init: float = 0.0,
         min_z: float = 0.25,
@@ -64,46 +71,56 @@ class QuadrotorDirectController:
         self.manual_roll = 0.0
         self.manual_pitch = 0.0
 
-    def _desired_acceleration(
+    def compute_nominal_input(
         self,
+        pilot_cmd: np.ndarray,
         pos: np.ndarray,
         vel: np.ndarray,
-        u_star: np.ndarray,
         dt: float,
     ) -> np.ndarray:
-        cmd = np.asarray(u_star, dtype=float).copy()
+        """Map pilot command to the nominal acceleration u* of p_ddot = u.
+
+        All pilot-side shaping (velocity-to-acceleration proportional feedback,
+        pilot comfort damping, speed limiting, and floor guard) lives here,
+        strictly upstream of any CBF safety filter.
+        """
+        pos = np.asarray(pos, dtype=float)
+        vel = np.asarray(vel, dtype=float)
+        cmd = np.asarray(pilot_cmd, dtype=float).copy()
+        dt_safe = max(float(dt), 1e-3)
 
         if self.mode == "velocity":
             speed_cmd = float(np.linalg.norm(cmd))
-            if speed_cmd > self.max_speed:
+            if math.isfinite(self.max_speed) and speed_cmd > self.max_speed:
                 cmd = cmd * (self.max_speed / speed_cmd)
             if pos[2] <= self.min_z and cmd[2] < 0.0:
                 cmd[2] = 0.0
             # Cap gain for discrete-time ZOH stability at CoppeliaSim step sizes
-            kv = min(self.vel_kp, 0.45 / max(dt, 1e-3))
+            kv = min(self.vel_kp, 0.45 / dt_safe)
             return kv * (cmd - vel)
 
-        # Acceleration mode: damped double-integrator feel with speed cap
+        # Acceleration mode: optional pilot damping and soft speed cap in u*
         if pos[2] <= self.min_z:
             if cmd[2] < 0.0:
                 cmd[2] = 0.0
             if vel[2] < 0.0:
                 cmd[2] = max(cmd[2], -3.0 * vel[2])
 
-        a_des = cmd - self.accel_damping * vel
-        speed = float(np.linalg.norm(vel))
-        if speed > 1e-6:
-            v_hat = vel / speed
-            radial = float(np.dot(a_des, v_hat))
-            soft_start = 0.9 * self.max_speed
-            if speed >= self.max_speed:
-                if radial > 0.0:
-                    a_des = a_des - radial * v_hat
-                a_des = a_des - 3.0 * (speed - self.max_speed) * v_hat
-            elif speed > soft_start and radial > 0.0:
-                taper = (self.max_speed - speed) / (self.max_speed - soft_start)
-                a_des = a_des - (1.0 - taper) * radial * v_hat
-        return a_des
+        u_star = cmd - self.accel_damping * vel
+        if math.isfinite(self.max_speed):
+            speed = float(np.linalg.norm(vel))
+            if speed > 1e-6:
+                v_hat = vel / speed
+                radial = float(np.dot(u_star, v_hat))
+                soft_start = 0.9 * self.max_speed
+                if speed >= self.max_speed:
+                    if radial > 0.0:
+                        u_star = u_star - radial * v_hat
+                    u_star = u_star - 3.0 * (speed - self.max_speed) * v_hat
+                elif speed > soft_start and radial > 0.0:
+                    taper = (self.max_speed - speed) / (self.max_speed - soft_start)
+                    u_star = u_star - (1.0 - taper) * radial * v_hat
+        return u_star
 
     def compute_wrench(
         self,
@@ -111,19 +128,23 @@ class QuadrotorDirectController:
         vel: np.ndarray,
         rot_mat: np.ndarray,
         omega_world: np.ndarray,
-        u_star: np.ndarray,
+        u_applied: np.ndarray,
         rpy_rate: np.ndarray,
         dt: float,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Compute world-frame force and torque to apply to the quadrotor body.
+        """Realize p_ddot = u_applied on the 6-DOF rigid body via SE(3) control.
+
+        Unlike ``compute_nominal_input``, this inner feedback-linearizing layer
+        applies no velocity feedback, damping, or speed clamping to ``u_applied``,
+        so that a CBF safety filter acting on p_ddot = u sees an exact double
+        integrator (away from tilt/thrust feasibility limits).
 
         Returns:
             force_world: shape (3,) force [Fx, Fy, Fz] in Newtons
             torque_world: shape (3,) torque [Tx, Ty, Tz] in N*m
-            a_des: shape (3,) desired world-frame translational acceleration in m/s^2
+            a_des: shape (3,) feasible desired world-frame acceleration in m/s^2
         """
-        pos = np.asarray(pos, dtype=float)
-        vel = np.asarray(vel, dtype=float)
+        _ = pos, vel
         rot_mat = np.asarray(rot_mat, dtype=float).reshape(3, 3)
         omega_world = np.asarray(omega_world, dtype=float)
         rpy_rate = np.asarray(rpy_rate, dtype=float)
@@ -141,11 +162,11 @@ class QuadrotorDirectController:
             self.manual_roll = 0.0
             self.manual_pitch = 0.0
 
-        a_des = self._desired_acceleration(pos, vel, u_star, dt_safe)
+        a_des = np.asarray(u_applied, dtype=float).copy()
 
         # Desired total force in world frame (compensating gravity along +Z)
         f_des = self.mass * (a_des + np.array([0.0, 0.0, self.gravity], dtype=float))
-        min_fz = 0.25 * self.mass * self.gravity
+        min_fz = 0.20 * self.mass * self.gravity
         if f_des[2] < min_fz:
             f_des[2] = min_fz
 
@@ -156,6 +177,8 @@ class QuadrotorDirectController:
             scale = max_f_xy / f_xy
             f_des[0] *= scale
             f_des[1] *= scale
+
+        a_des_feasible = f_des / self.mass - np.array([0.0, 0.0, self.gravity], dtype=float)
 
         # Construct desired rotation matrix R_des from desired thrust axis and yaw
         b3_des = f_des / np.linalg.norm(f_des)
@@ -187,8 +210,8 @@ class QuadrotorDirectController:
         e_omega = omega_body - rot_mat.T @ omega_des_world
 
         # Discrete-time ZOH stability caps on natural frequencies
-        omega_rp = min(self.att_omega_rp, 0.35 / dt_safe)
-        omega_yaw = min(self.att_omega_yaw, 0.30 / dt_safe)
+        omega_rp = min(self.att_omega_rp, 0.55 / dt_safe)
+        omega_yaw = min(self.att_omega_yaw, 0.45 / dt_safe)
 
         kr = np.array([omega_rp**2, omega_rp**2, omega_yaw**2], dtype=float)
         kw = np.array(
@@ -204,4 +227,4 @@ class QuadrotorDirectController:
         tau_body = self.inertia @ ang_acc_des + np.cross(omega_body, self.inertia @ omega_body)
         tau_world = rot_mat @ tau_body
 
-        return force_world, tau_world, a_des
+        return force_world, tau_world, a_des_feasible

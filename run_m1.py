@@ -18,11 +18,11 @@ STATIC_OBS_RADIUS = 0.25
 MOVING_OBS_RADIUS = 0.25
 
 # Default command mode: "velocity" or "acceleration" (override via --mode)
-CONTROL_MODE = "velocity"
+CONTROL_MODE = "acceleration"
 
 MIN_Z = 0.25
 ENABLE_MANUAL_ROLL_PITCH = False
-MAX_TILT_RAD = 0.45
+MAX_TILT_RAD = 0.60
 
 VEL_MAG = 0.8
 ACCEL_MAG = 0.8
@@ -36,13 +36,6 @@ MAX_SPEED = 0.8
 MOV_CENTER = np.array([1.5, 0.0, 1.0], dtype=float)
 MOV_AMP_Y = 0.6
 MOV_FREQ_HZ = 0.15
-
-# --- Onboard camera settings ---
-CAMERA_RESOLUTION = (320, 180)
-CAMERA_ALIAS = "QuadrotorCamera"
-CAMERA_LOCAL_POSITION = (0.12, 0.0, 0.06)
-CAMERA_LOCAL_ORIENTATION = (math.pi / 2, math.pi / 2, 0.0)
-CAMERA_VIEW = (0.82, 0.82, 0.30, 0.24)
 
 
 def parse_args():
@@ -71,46 +64,37 @@ def is_colliding(sim, entity_a: int, entity_b: int) -> bool:
     return bool(res and res > 0)
 
 
-def remove_stale_onboard_cameras(sim):
-    stale_cameras = [
-        handle
-        for handle in sim.getObjectsInTree(sim.handle_scene)
-        if sim.getObjectAlias(handle) == CAMERA_ALIAS
+def stop_simulation_if_running(sim):
+    """Stop the CoppeliaSim simulation if it is currently active."""
+    if sim.getSimulationState() != sim.simulation_stopped:
+        sim.stopSimulation()
+        while sim.getSimulationState() != sim.simulation_stopped:
+            time.sleep(0.01)
+
+
+def find_drone_body_shapes(sim, drone_handle: int) -> tuple[int, list[int]]:
+    """Return the primary dynamic body handle and all dynamic shape handles under the quadrotor."""
+    shape_handles = sim.getObjectsInTree(drone_handle, sim.object_shape_type, 0)
+    dynamic_shapes = [
+        h for h in shape_handles if sim.getObjectInt32Param(h, sim.shapeintparam_static) == 0
     ]
-    if stale_cameras:
-        sim.removeObjects(stale_cameras)
+    if not dynamic_shapes:
+        raise RuntimeError(
+            f"No dynamic shapes found under '{DRONE_PATH}'. Direct physics control requires a dynamic quadrotor."
+        )
 
-
-def create_onboard_camera(sim, parent_handle):
-    camera_handle = sim.createVisionSensor(
-        2 | 4,
-        [*CAMERA_RESOLUTION, 0, 0],
-        [0.01, 100.0, math.radians(70), 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    )
-    sim.setObjectAlias(camera_handle, CAMERA_ALIAS)
-    sim.setObjectParent(camera_handle, parent_handle, False)
-    sim.setObjectPosition(camera_handle, list(CAMERA_LOCAL_POSITION), parent_handle)
-    sim.setObjectOrientation(camera_handle, list(CAMERA_LOCAL_ORIENTATION), parent_handle)
-    return camera_handle
-
-
-def disable_quadcopter_target_control(sim, drone_handle: int):
-    """Deactivate built-in target-tracking scripts and remove any target dummy under the quadrotor."""
-    model_prop = sim.getModelProperty(drone_handle)
-    sim.setModelProperty(drone_handle, model_prop | sim.modelproperty_scripts_inactive)
-    try:
-        sim.setBoolProperty(drone_handle, "model.scriptsNotActive", True)
-    except Exception:
-        pass
-
-    stale_targets = [
-        handle
-        for handle in sim.getObjectsInTree(drone_handle, sim.handle_all, 0)
-        if sim.getObjectAlias(handle).lower() == "target"
-    ]
-    if stale_targets:
-        sim.removeObjects(stale_targets)
-        print(f"Removed {len(stale_targets)} target object(s) under {DRONE_PATH}.")
+    if drone_handle in dynamic_shapes:
+        body_handle = drone_handle
+    else:
+        base_candidates = [
+            h for h in dynamic_shapes if sim.getObjectAlias(h).lower() in ("base", "quadcopter")
+        ]
+        body_handle = (
+            base_candidates[0]
+            if base_candidates
+            else max(dynamic_shapes, key=lambda h: float(sim.getShapeMass(h)))
+        )
+    return body_handle, dynamic_shapes
 
 
 def get_scene_gravity(sim) -> float:
@@ -140,26 +124,7 @@ def _matrix12_to_rot_pos(mat12) -> tuple[np.ndarray, np.ndarray]:
 
 def resolve_drone_dynamics(sim, drone_handle: int) -> tuple[int, float, np.ndarray, float]:
     """Identify the primary dynamic body shape, total mass, composite inertia, and gravity."""
-    shape_handles = sim.getObjectsInTree(drone_handle, sim.object_shape_type, 0)
-    dynamic_shapes = [
-        h for h in shape_handles if sim.getObjectInt32Param(h, sim.shapeintparam_static) == 0
-    ]
-    if not dynamic_shapes:
-        raise RuntimeError(
-            f"No dynamic shapes found under '{DRONE_PATH}'. Direct physics control requires a dynamic quadrotor."
-        )
-
-    if drone_handle in dynamic_shapes:
-        body_handle = drone_handle
-    else:
-        base_candidates = [
-            h for h in dynamic_shapes if sim.getObjectAlias(h).lower() in ("base", "quadcopter")
-        ]
-        body_handle = (
-            base_candidates[0]
-            if base_candidates
-            else max(dynamic_shapes, key=lambda h: float(sim.getShapeMass(h)))
-        )
+    body_handle, dynamic_shapes = find_drone_body_shapes(sim, drone_handle)
 
     _, body_com_mat = sim.getShapeInertia(body_handle)
     _, body_com_offset = _matrix12_to_rot_pos(body_com_mat)
@@ -205,18 +170,13 @@ def main():
     client = RemoteAPIClient()
     sim = client.require("sim")
 
-    if sim.getSimulationState() != sim.simulation_stopped:
-        sim.stopSimulation()
-        while sim.getSimulationState() != sim.simulation_stopped:
-            time.sleep(0.01)
+    stop_simulation_if_running(sim)
 
     drone_handle = sim.getObject(DRONE_PATH)
     goal_handle = safe_get_object(sim, GOAL_PATH)
     static_obs_handle = safe_get_object(sim, STATIC_OBS_PATH)
     moving_obs_handle = safe_get_object(sim, MOVING_OBS_PATH)
 
-    remove_stale_onboard_cameras(sim)
-    disable_quadcopter_target_control(sim, drone_handle)
     body_handle, total_mass, total_inertia, gravity = resolve_drone_dynamics(sim, drone_handle)
 
     drone_col = sim.createCollection()
@@ -230,8 +190,6 @@ def main():
         tilt_rate=TILT_RATE,
     )
     logger = FlightLogger("logs/m1_flight.csv")
-    camera_handle = create_onboard_camera(sim, body_handle)
-    camera_view_handle = None
     simulation_started = False
 
     min_dist_static = math.inf
@@ -263,9 +221,6 @@ def main():
             sim.setObjectPosition(moving_obs_handle, sim.handle_world, MOV_CENTER.tolist())
 
         prev_t = sim.getSimulationTime()
-
-        camera_view_handle = sim.floatingViewAdd(*CAMERA_VIEW, 2 | 4 | 8)
-        sim.adjustView(camera_view_handle, camera_handle, 64, "Quadrotor camera")
 
         print(
             f"Direct dynamic control active | mode={control_mode} | "
@@ -327,8 +282,14 @@ def main():
             if not math.isnan(dist_moving) and dist_moving <= (DRONE_RADIUS + MOVING_OBS_RADIUS):
                 sim_collision = 1
 
-            # Pilot command -> direct dynamic wrench on quadrotor body
-            u_star, rpy_rate = pilot.get_nominal_command()
+            # Pilot command -> nominal double-integrator input u* -> (M2 CBF) -> u_applied -> wrench
+            pilot_cmd, rpy_rate = pilot.get_nominal_command()
+            u_star = controller.compute_nominal_input(
+                pilot_cmd=pilot_cmd,
+                pos=drone_pos,
+                vel=drone_vel,
+                dt=dt,
+            )
             u_applied = u_star
 
             force_world, torque_world, _ = controller.compute_wrench(
@@ -336,7 +297,7 @@ def main():
                 vel=drone_vel,
                 rot_mat=rot_mat,
                 omega_world=omega_world,
-                u_star=u_applied,
+                u_applied=u_applied,
                 rpy_rate=rpy_rate,
                 dt=dt,
             )
@@ -355,7 +316,7 @@ def main():
                 sim_collision=sim_collision,
             )
 
-            if np.linalg.norm(u_star) > 0 or np.linalg.norm(rpy_rate) > 0 or sim_collision:
+            if np.linalg.norm(pilot_cmd) > 0 or np.linalg.norm(rpy_rate) > 0 or sim_collision:
                 print(
                     f"t={t:5.2f}s | mode={control_mode[:3]} | pos={np.round(drone_pos, 2)} | "
                     f"vel={np.round(drone_vel, 2)} | d_mov={dist_moving:.2f}m | col={sim_collision}"
@@ -368,13 +329,8 @@ def main():
     finally:
         pilot.close()
         logger.close()
-        if camera_view_handle is not None:
-            sim.floatingViewRemove(camera_view_handle)
         if simulation_started:
-            sim.stopSimulation()
-            while sim.getSimulationState() != sim.simulation_stopped:
-                time.sleep(0.01)
-        sim.removeObjects([camera_handle])
+            stop_simulation_if_running(sim)
         print("Simulation stopped. Log saved to logs/m1_flight.csv")
         print(f"Min dist static: {min_dist_static:.3f}m | Min dist moving: {min_dist_moving:.3f}m")
 
