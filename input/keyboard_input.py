@@ -28,12 +28,14 @@ class KeyboardPilotInput:
         vel_mag: float = 0.8,        # m/s (used in velocity mode)
         mode: str = "velocity",
         start_listener: bool = True,
+        use_body_frame: bool = True,
     ):
         self.accel_mag = float(accel_mag)
         self.vel_mag = float(vel_mag)
         self.yaw_rate = float(yaw_rate)
         self.tilt_rate = float(tilt_rate)
         self.mode = normalize_control_mode(mode)
+        self.use_body_frame = bool(use_body_frame)
         self._pressed = set()
         self._listener = None
         if start_listener:
@@ -52,12 +54,19 @@ class KeyboardPilotInput:
     def set_mode(self, mode: str) -> None:
         self.mode = normalize_control_mode(mode)
 
+    def toggle_reference_frame(self) -> bool:
+        """Toggle between quadrotor body frame (True) and world/headless frame (False)."""
+        self.use_body_frame = not self.use_body_frame
+        return self.use_body_frame
+
     def _on_press(self, key):
         try:
             k = key.char.lower() if key.char else None
         except AttributeError:
             k = str(key)
         if k:
+            if k == "h" and k not in self._pressed:
+                self.toggle_reference_frame()
             self._pressed.add(k)
 
     def _on_release(self, key):
@@ -71,25 +80,27 @@ class KeyboardPilotInput:
     def get_nominal_command(self) -> tuple[np.ndarray, np.ndarray]:
         """
         Returns:
-            u_star: shape (3,) nominal command in world frame:
+            u_star: shape (3,) nominal command in the active NED frame
+                (quadrotor body-NED when ``use_body_frame`` is True,
+                or world-NED / headless when False):
                 - velocity [vx, vy, vz] (m/s) when mode == 'velocity'
                 - acceleration [ax, ay, az] (m/s^2) when mode == 'acceleration'
-            rpy_rate: shape (3,) angular rates [roll_rate, pitch_rate, yaw_rate] in rad/s
+            rpy_rate: shape (3,) angular rates [roll_rate, pitch_rate, yaw_rate] in rad/s (NED)
         """
         mag = self.command_mag
         u_star = np.zeros(3, dtype=float)
         if "w" in self._pressed:
-            u_star[0] += mag  # +X
+            u_star[0] += mag  # +X (forward)
         if "s" in self._pressed:
-            u_star[0] -= mag  # -X
-        if "a" in self._pressed:
-            u_star[1] += mag  # +Y
+            u_star[0] -= mag  # -X (backward)
         if "d" in self._pressed:
-            u_star[1] -= mag  # -Y
-        if "r" in self._pressed:
-            u_star[2] += mag  # +Z
+            u_star[1] += mag  # +Y (right)
+        if "a" in self._pressed:
+            u_star[1] -= mag  # -Y (left)
         if "f" in self._pressed:
-            u_star[2] -= mag  # -Z
+            u_star[2] += mag  # +Z (down)
+        if "r" in self._pressed:
+            u_star[2] -= mag  # -Z (up)
 
         rpy_rate = np.zeros(3, dtype=float)
         # Optional roll (Z / X) and pitch (C / V)
@@ -102,10 +113,10 @@ class KeyboardPilotInput:
         if "v" in self._pressed:
             rpy_rate[1] -= self.tilt_rate
 
-        # Yaw left/right (Q / E)
-        if "q" in self._pressed:
-            rpy_rate[2] += self.yaw_rate
+        # Yaw right/left in NED (E = CW/+Z, Q = CCW/-Z)
         if "e" in self._pressed:
+            rpy_rate[2] += self.yaw_rate
+        if "q" in self._pressed:
             rpy_rate[2] -= self.yaw_rate
 
         return u_star, rpy_rate

@@ -32,6 +32,10 @@ YAW_RATE = 0.45
 TILT_RATE = 0.45
 MAX_SPEED = 0.8
 
+# Proper rotation Rx(pi) mapping between CoppeliaSim Z-up (NWU) and NED.
+# Self-inverse and orthogonal: T = T.T = T^-1, det(T) = +1.
+SIM_TO_NED = np.diag([1.0, -1.0, -1.0])
+
 # Moving obstacle sinusoidal motion parameters (along Y axis)
 MOV_CENTER = np.array([1.5, 0.0, 1.0], dtype=float)
 MOV_AMP_Y = 0.6
@@ -202,31 +206,37 @@ def main():
         while sim.getSimulationState() == sim.simulation_stopped:
             time.sleep(0.01)
 
-        rpy_init = np.array(sim.getObjectOrientation(body_handle, sim.handle_world), dtype=float)
+        rot_sim_init, _ = _matrix12_to_rot_pos(sim.getObjectMatrix(body_handle, sim.handle_world))
+        rot_ned_init = SIM_TO_NED @ rot_sim_init @ SIM_TO_NED
+        yaw_init_ned = math.atan2(rot_ned_init[1, 0], rot_ned_init[0, 0])
+        total_inertia_ned = SIM_TO_NED @ total_inertia @ SIM_TO_NED
         controller = QuadrotorDirectController(
             mass=total_mass,
-            inertia=total_inertia,
+            inertia=total_inertia_ned,
             gravity=gravity,
             mode=control_mode,
             max_speed=MAX_SPEED,
             max_tilt_rad=MAX_TILT_RAD,
             vel_kp=VEL_KP,
             accel_damping=ACCEL_DAMPING,
-            yaw_init=float(rpy_init[2]),
+            yaw_init=yaw_init_ned,
             min_z=MIN_Z,
             enable_manual_roll_pitch=ENABLE_MANUAL_ROLL_PITCH,
+            use_body_frame=pilot.use_body_frame,
         )
 
         if moving_obs_handle is not None:
             sim.setObjectPosition(moving_obs_handle, sim.handle_world, MOV_CENTER.tolist())
 
         prev_t = sim.getSimulationTime()
+        prev_use_body_frame = pilot.use_body_frame
 
         print(
             f"Direct dynamic control active | mode={control_mode} | "
+            f"frame={'body-NED' if prev_use_body_frame else 'world-NED (headless)'} | "
             f"mass={total_mass:.3f}kg | I_diag={np.round(np.diag(total_inertia), 4)}"
         )
-        print("Running continuously until Ctrl+C. Controls: W/A/S/D (X/Y), R/F (Z), Q/E (Yaw).")
+        print("Running continuously until Ctrl+C. Controls (NED): W/S/A/D (Fwd/Back/Left/Right), R/F (Up/Down), Q/E (Yaw L/R), H (Toggle Body/World frame).")
 
         while True:
             t = sim.getSimulationTime()
@@ -282,26 +292,40 @@ def main():
             if not math.isnan(dist_moving) and dist_moving <= (DRONE_RADIUS + MOVING_OBS_RADIUS):
                 sim_collision = 1
 
-            # Pilot command -> nominal double-integrator input u* -> (M2 CBF) -> u_applied -> wrench
+            # Pilot command (body-NED) -> nominal body-NED accel u* -> (M2 CBF) -> u_applied -> wrench (world-NED -> sim)
+            rot_ned = SIM_TO_NED @ rot_mat @ SIM_TO_NED
+            drone_pos_ned = SIM_TO_NED @ drone_pos
+            drone_vel_ned = SIM_TO_NED @ drone_vel
+            omega_world_ned = SIM_TO_NED @ omega_world
+
             pilot_cmd, rpy_rate = pilot.get_nominal_command()
+            if pilot.use_body_frame != prev_use_body_frame:
+                prev_use_body_frame = pilot.use_body_frame
+                controller.use_body_frame = prev_use_body_frame
+                frame_label = "quadrotor (body-NED)" if prev_use_body_frame else "world-NED (headless)"
+                print(f"Reference frame toggled -> {frame_label}")
+
             u_star = controller.compute_nominal_input(
                 pilot_cmd=pilot_cmd,
-                pos=drone_pos,
-                vel=drone_vel,
+                pos=drone_pos_ned,
+                vel=drone_vel_ned,
+                rot_mat=rot_ned,
                 dt=dt,
             )
             u_applied = u_star
 
-            force_world, torque_world, _ = controller.compute_wrench(
-                pos=drone_pos,
-                vel=drone_vel,
-                rot_mat=rot_mat,
-                omega_world=omega_world,
+            force_world_ned, torque_world_ned, _ = controller.compute_wrench(
+                pos=drone_pos_ned,
+                vel=drone_vel_ned,
+                rot_mat=rot_ned,
+                omega_world=omega_world_ned,
                 u_applied=u_applied,
                 rpy_rate=rpy_rate,
                 dt=dt,
             )
-            sim.addForceAndTorque(body_handle, force_world.tolist(), torque_world.tolist())
+            force_sim = SIM_TO_NED @ force_world_ned
+            torque_sim = SIM_TO_NED @ torque_world_ned
+            sim.addForceAndTorque(body_handle, force_sim.tolist(), torque_sim.tolist())
 
             logger.log_step(
                 t=t,
