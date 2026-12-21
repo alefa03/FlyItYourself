@@ -22,25 +22,16 @@ def _rot_y(angle: float) -> np.ndarray:
 class QuadrotorDirectController:
     """Two-stage feedback-linearizing quadrotor controller on SE(3) in NED convention.
 
-    All positions, velocities, rotation matrices, angular velocities, forces,
-    and torques passed into or returned by this controller use the **NED**
-    (North-East-Down: +X forward, +Y right, +Z down) convention, where gravity
-    acts along +Z (+g * e3) and collective thrust pushes along -b3.
+    - **Stage 1** (``compute_nominal_input``):
+            Converts pilot commands (desired body-frame velocity or acceleration)
+            into the nominal body-frame acceleration input u* in R^3.
 
-    Control commands (``pilot_cmd``, nominal acceleration ``u*``, and
-    ``u_applied``) are expressed in the **quadrotor's body-NED reference frame**,
-    NOT the world frame.
-
-    Stage 1 (``compute_nominal_input``):
-        Converts pilot commands (desired body-frame velocity or acceleration)
-        into the nominal body-frame acceleration input u* in R^3.
-
-    Stage 2 (``compute_wrench``):
-        Executes a desired body-frame acceleration u_applied in R^3 (either u*
-        directly in unfiltered flight, or the CBF-filtered input in shared
-        control) by transforming it to world-NED via R * u_applied, cancelling
-        gravity, and tracking the corresponding thrust direction and yaw on
-        SO(3), applying force and torque to the rigid body.
+    - **Stage 2** (``compute_wrench``):
+            Executes a desired body-frame acceleration u_applied in R^3 (either u*
+            directly in unfiltered flight, or the CBF-filtered input in shared
+            control) by transforming it to world-NED via R * u_applied, cancelling
+            gravity, and tracking the corresponding thrust direction and yaw on
+            SO(3), applying force and torque to the rigid body.
     """
 
     def __init__(
@@ -91,16 +82,13 @@ class QuadrotorDirectController:
         rot_mat: np.ndarray | None = None,
         use_body_frame: bool | None = None,
     ) -> np.ndarray:
-        """Map pilot command to nominal acceleration u* in the active NED frame.
+        """Map pilot command to nominal acceleration u* in the active NED frame."""
 
-        When ``use_body_frame`` is True (default), ``pilot_cmd`` and ``u_star``
-        are expressed in the quadrotor's body-NED reference frame. When False
-        (headless mode), they are expressed in the world-NED frame.
-        """
         pos = np.asarray(pos, dtype=float)
         vel = np.asarray(vel, dtype=float)
         cmd = np.asarray(pilot_cmd, dtype=float).copy()
         body_mode = self.use_body_frame if use_body_frame is None else bool(use_body_frame)
+        
         if body_mode and rot_mat is not None:
             rot = np.asarray(rot_mat, dtype=float).reshape(3, 3)
         else:
@@ -159,27 +147,8 @@ class QuadrotorDirectController:
         dt: float,
         use_body_frame: bool | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Realize p_ddot = R * u_applied on the 6-DOF rigid body in NED via SE(3) control.
-
-        Unlike ``compute_nominal_input``, this inner feedback-linearizing layer
-        applies no velocity feedback, damping, or speed clamping to ``u_applied``,
-        so that a CBF safety filter sees an exact double integrator (away from
-        tilt/thrust feasibility limits).
-
-        Args:
-            pos: shape (3,) world-NED position (unused here).
-            vel: shape (3,) world-NED linear velocity (unused here).
-            rot_mat: shape (3, 3) rotation matrix from body-NED to world-NED.
-            omega_world: shape (3,) angular velocity in world-NED frame.
-            u_applied: shape (3,) desired acceleration in **body-NED** frame (m/s^2).
-            rpy_rate: shape (3,) [roll_rate, pitch_rate, yaw_rate] in rad/s (NED).
-            dt: simulation timestep in seconds.
-
-        Returns:
-            force_world: shape (3,) force [Fx, Fy, Fz] in world-NED (Newtons)
-            torque_world: shape (3,) torque [Tx, Ty, Tz] in world-NED (N*m)
-            a_des_feasible_body: shape (3,) feasible desired body-NED acceleration (m/s^2)
-        """
+        """Realize p_ddot = R * u_applied on the 6-DOF rigid body in NED via SE(3) control."""
+        
         _ = pos, vel
         rot_mat = np.asarray(rot_mat, dtype=float).reshape(3, 3)
         omega_world = np.asarray(omega_world, dtype=float)

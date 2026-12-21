@@ -18,7 +18,7 @@ def normalize_control_mode(mode: str) -> str:
 
 
 class KeyboardPilotInput:
-    """Global keyboard reader -> nominal command u* (velocity or accel) and attitude rates."""
+    """Read keyboard input for velocity/acceleration commands and attitude rates."""
 
     def __init__(
         self,
@@ -78,15 +78,7 @@ class KeyboardPilotInput:
             self._pressed.remove(k)
 
     def get_nominal_command(self) -> tuple[np.ndarray, np.ndarray]:
-        """
-        Returns:
-            u_star: shape (3,) nominal command in the active NED frame
-                (quadrotor body-NED when ``use_body_frame`` is True,
-                or world-NED / headless when False):
-                - velocity [vx, vy, vz] (m/s) when mode == 'velocity'
-                - acceleration [ax, ay, az] (m/s^2) when mode == 'acceleration'
-            rpy_rate: shape (3,) angular rates [roll_rate, pitch_rate, yaw_rate] in rad/s (NED)
-        """
+        """Return nominal 3D velocity or acceleration command and roll/pitch/yaw rates in the active NED frame."""
         mag = self.command_mag
         u_star = np.zeros(3, dtype=float)
         if "w" in self._pressed:
